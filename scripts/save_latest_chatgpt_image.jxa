@@ -1,0 +1,160 @@
+#!/usr/bin/osascript -l JavaScript
+ObjC.import("Foundation");
+
+function unwrap(x) {
+  return ObjC.unwrap(x);
+}
+
+function ns(s) {
+  return $(s);
+}
+
+function writeBase64Png(path, dataUrl) {
+  const comma = dataUrl.indexOf(",");
+  if (comma < 0) throw new Error("Invalid data URL");
+  const b64 = dataUrl.slice(comma + 1);
+  const data = $.NSData.alloc.initWithBase64EncodedStringOptions(ns(b64), 0);
+  const ok = data.writeToFileAtomically(ns(path), true);
+  if (!ok) throw new Error("Failed to write PNG " + path);
+}
+
+function sha256(path) {
+  const app = Application.currentApplication();
+  app.includeStandardAdditions = true;
+  const quoted = "'" + path.replace(/'/g, "'\\''") + "'";
+  const out = app.doShellScript("/usr/bin/shasum -a 256 " + quoted);
+  return out.trim().split(/\s+/)[0];
+}
+
+function writeText(path, text) {
+  const ok = ns(text).writeToFileAtomicallyEncodingError(ns(path), true, $.NSUTF8StringEncoding, null);
+  if (!ok) throw new Error("Failed to write " + path);
+}
+
+function ensureDir(path) {
+  $.NSFileManager.defaultManager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(
+    ns(path),
+    true,
+    $(),
+    null
+  );
+}
+
+const args = ObjC.deepUnwrap($.NSProcessInfo.processInfo.arguments);
+if (args.length < 5) {
+  throw new Error("Usage: osascript -l JavaScript save_latest_chatgpt_image.jxa <figure_id> [out_png]");
+}
+
+const figId = args[4];
+const cwd = unwrap($.NSFileManager.defaultManager.currentDirectoryPath);
+const outPath = args[5] || (cwd + "/" + figId + ".png");
+const metaPath = outPath.replace(/\.png$/i, ".json");
+const outDir = outPath.replace(/\/[^\/]+$/, "");
+if (outDir && outDir !== outPath) ensureDir(outDir);
+
+const chrome = Application("Google Chrome");
+const win = chrome.windows[0];
+const tab = win.activeTab();
+
+const js = `(() => {
+  const pairs = [...document.images].map((img, idx) => ({ img, idx }))
+    .filter(({img}) =>
+      (((img.naturalWidth || 0) >= 900 && (img.naturalHeight || 0) >= 600) ||
+        (img.getBoundingClientRect().width >= 420 && img.getBoundingClientRect().height >= 230)) &&
+      (img.currentSrc || img.src || '') &&
+      !!img.closest('article,[data-message-author-role="assistant"],[data-testid^="conversation-turn"]')
+    )
+    .sort((a,b) => {
+      const at = a.img.getBoundingClientRect().top + window.scrollY;
+      const bt = b.img.getBoundingClientRect().top + window.scrollY;
+      return (at - bt) || (a.idx - b.idx);
+    });
+  if (!pairs.length) return JSON.stringify({ok:false, error:'no large images'});
+  const img = pairs[pairs.length - 1].img;
+  const src = img.currentSrc || img.src || '';
+  const rect = img.getBoundingClientRect();
+  if (!img.naturalWidth || !img.naturalHeight) {
+    const key = '__codex_latest_image_fetch';
+    window[key] = {status:'pending'};
+    fetch(src, {credentials:'include'})
+      .then(r => {
+        if (!r.ok) throw new Error('fetch failed ' + r.status);
+        return r.blob();
+      })
+      .then(blob => {
+        const reader = new FileReader();
+        reader.onload = () => { window[key] = {status:'done', data:String(reader.result), type:blob.type, size:blob.size}; };
+        reader.onerror = () => { window[key] = {status:'error', error:String(reader.error)}; };
+        reader.readAsDataURL(blob);
+      })
+      .catch(err => { window[key] = {status:'error', error:String(err && err.message || err)}; });
+    return JSON.stringify({
+      ok:true,
+      needsFetch:true,
+      key,
+      info: {
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+        src,
+        top: Math.round(rect.top + window.scrollY),
+        url: location.href,
+        title: document.title
+      }
+    });
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(img, 0, 0);
+  return JSON.stringify({
+    ok:true,
+    data: canvas.toDataURL('image/png'),
+    info: {
+      width: img.naturalWidth,
+      height: img.naturalHeight,
+      src: img.currentSrc || img.src || '',
+      top: Math.round(img.getBoundingClientRect().top + window.scrollY),
+      url: location.href,
+      title: document.title
+    }
+  });
+})()`;
+
+const result = JSON.parse(tab.execute({ javascript: js }));
+if (!result.ok) throw new Error(JSON.stringify(result));
+if (result.needsFetch) {
+  const started = Date.now();
+  while ((Date.now() - started) < 60 * 1000) {
+    delay(0.5);
+    const state = JSON.parse(tab.execute({ javascript: `(() => JSON.stringify(window[${JSON.stringify(result.key)}] || {status:'missing'}))()` }));
+    if (state.status === "done") {
+      writeBase64Png(outPath, state.data);
+      result.info.fetchedType = state.type || "";
+      result.info.fetchedSize = state.size || 0;
+      break;
+    }
+    if (state.status === "error") throw new Error(JSON.stringify(state));
+  }
+} else {
+  writeBase64Png(outPath, result.data);
+}
+const hash = sha256(outPath);
+delete result.data;
+const meta = {
+  figure_id: figId,
+  output_path: outPath,
+  meta_path: metaPath,
+  generated_at: new Date().toISOString(),
+  generation_method: "ChatGPT web image workflow, latest-image fallback save",
+  image: {
+    width: result.info.width,
+    height: result.info.height,
+    sha256: hash,
+    src: result.info.src,
+    conversation_url: result.info.url,
+    top: result.info.top,
+  },
+};
+writeText(metaPath, JSON.stringify(meta, null, 2) + "\n");
+console.log(JSON.stringify(meta, null, 2));

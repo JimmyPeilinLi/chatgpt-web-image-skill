@@ -1,0 +1,4 @@
+interface:
+  display_name: "ChatGPT Web Image"
+  short_description: "Generate images through ChatGPT web, not APIs"
+  default_prompt: "Use $chatgpt-web-image to generate a professional advanced bitmap image and save it with provenance."

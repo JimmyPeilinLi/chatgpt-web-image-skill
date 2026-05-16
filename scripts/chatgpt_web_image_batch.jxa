@@ -1,0 +1,614 @@
+#!/usr/bin/osascript -l JavaScript
+ObjC.import("Foundation");
+
+const ARGS = ObjC.deepUnwrap($.NSProcessInfo.processInfo.arguments);
+if (ARGS.length < 5) {
+  throw new Error(
+    "Usage: osascript -l JavaScript chatgpt_web_image_batch.jxa <run_dir> [all|id1,id2] [prompt_dir] [image_dir]"
+  );
+}
+
+const RUN = String(ARGS[4]).replace(/\/+$/, "");
+const REQUESTED_LIST = ARGS[5] || "all";
+const PROMPT_DIR = ARGS[6] || (RUN + "/prompts");
+const IMAGE_DIR = ARGS[7] || (RUN + "/images");
+const LOG_PATH = RUN + "/chatgpt_web_generation_log.jsonl";
+
+function unwrap(x) {
+  return ObjC.unwrap(x);
+}
+
+function ns(s) {
+  return $(s);
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function log(msg) {
+  console.log("[" + nowIso() + "] " + msg);
+}
+
+function ensureDir(path) {
+  $.NSFileManager.defaultManager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(
+    ns(path),
+    true,
+    $(),
+    null
+  );
+}
+
+function readText(path) {
+  const s = $.NSString.stringWithContentsOfFileEncodingError(ns(path), $.NSUTF8StringEncoding, null);
+  return unwrap(s);
+}
+
+function writeText(path, text) {
+  const ok = ns(text).writeToFileAtomicallyEncodingError(ns(path), true, $.NSUTF8StringEncoding, null);
+  if (!ok) {
+    throw new Error("Failed to write " + path);
+  }
+}
+
+function appendJsonl(obj) {
+  const line = JSON.stringify(obj) + "\n";
+  const fm = $.NSFileManager.defaultManager;
+  const oldText = fm.fileExistsAtPath(ns(LOG_PATH)) ? readText(LOG_PATH) : "";
+  writeText(LOG_PATH, oldText + line);
+}
+
+function listPromptIds() {
+  const fm = $.NSFileManager.defaultManager;
+  const items = ObjC.deepUnwrap(fm.contentsOfDirectoryAtPathError(ns(PROMPT_DIR), null)) || [];
+  return items
+    .filter(name => /\.txt$/i.test(name))
+    .map(name => name.replace(/\.txt$/i, ""))
+    .sort();
+}
+
+function writeBase64Png(path, dataUrl) {
+  const comma = dataUrl.indexOf(",");
+  if (comma < 0) {
+    throw new Error("Invalid data URL");
+  }
+  const b64 = dataUrl.slice(comma + 1);
+  const data = $.NSData.alloc.initWithBase64EncodedStringOptions(ns(b64), 0);
+  const ok = data.writeToFileAtomically(ns(path), true);
+  if (!ok) {
+    throw new Error("Failed to write PNG " + path);
+  }
+}
+
+function sha256(path) {
+  const app = Application.currentApplication();
+  app.includeStandardAdditions = true;
+  const quoted = "'" + path.replace(/'/g, "'\\''") + "'";
+  const out = app.doShellScript("/usr/bin/shasum -a 256 " + quoted);
+  return out.trim().split(/\s+/)[0];
+}
+
+function findChatGptTab() {
+  const chrome = Application("Google Chrome");
+  chrome.includeStandardAdditions = true;
+  const wins = chrome.windows();
+  let fallback = null;
+  for (let wi = 0; wi < wins.length; wi++) {
+    const tabs = wins[wi].tabs();
+    for (let ti = 0; ti < tabs.length; ti++) {
+      const url = tabs[ti].url() || "";
+      if (url.startsWith("https://chatgpt.com/")) {
+        const title = tabs[ti].title() || "";
+        const rec = { chrome, win: wins[wi], tab: tabs[ti], wi, ti, url, title };
+        if (url === "https://chatgpt.com/" || url.startsWith("https://chatgpt.com/c/")) {
+          wins[wi].activeTabIndex = ti + 1;
+          chrome.activate();
+          return rec;
+        }
+        fallback = rec;
+      }
+    }
+  }
+  if (fallback) {
+    fallback.win.activeTabIndex = fallback.ti + 1;
+    fallback.chrome.activate();
+    return fallback;
+  }
+  throw new Error("No ChatGPT tab found");
+}
+
+function pageEval(tab, js) {
+  return tab.execute({ javascript: js });
+}
+
+function pageJson(tab, js) {
+  const raw = pageEval(tab, js);
+  return JSON.parse(raw);
+}
+
+function clickByJs(tab, label) {
+  const js = `(() => {
+    function fire(el,type){ el.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window})); }
+    const target = [...document.querySelectorAll('button,[role=button],[role=menuitem],[role=menuitemradio],div,a')]
+      .find(el => ((el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim() === ${JSON.stringify(label)}));
+    if (!target) return JSON.stringify({ok:false, label:${JSON.stringify(label)}});
+    target.scrollIntoView({block:'center'});
+    ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(t => fire(target,t));
+    return JSON.stringify({ok:true, label:${JSON.stringify(label)}, tag:target.tagName, role:target.getAttribute('role')});
+  })()`;
+  return pageJson(tab, js);
+}
+
+function clickPlus(tab) {
+  const js = `(() => {
+    function fire(el,type){ el.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window})); }
+    const btn = [...document.querySelectorAll('button')]
+      .find(b => b.getAttribute('data-testid') === 'composer-plus-btn' || (b.getAttribute('aria-label') || '').includes('添加文件'));
+    if (!btn) return JSON.stringify({ok:false, error:'composer-plus-btn not found'});
+    btn.scrollIntoView({block:'center'});
+    ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(t => fire(btn,t));
+    return JSON.stringify({ok:true});
+  })()`;
+  return pageJson(tab, js);
+}
+
+function getState(tab) {
+  return pageJson(tab, `(() => {
+    const text = document.body.innerText || '';
+    const buttons = [...document.querySelectorAll('button,[role=button],[role=menuitemradio],[role=menuitem]')]
+      .map(el => ({
+        text:(el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim(),
+        aria: el.getAttribute('aria-label'),
+        testid: el.getAttribute('data-testid'),
+        role: el.getAttribute('role'),
+        disabled: !!el.disabled
+      }))
+      .filter(x => x.text || x.aria || x.testid || x.role);
+    return JSON.stringify({
+      url: location.href,
+      title: document.title,
+      hasPro: text.includes('Pro'),
+      hasAdvanced: text.includes('进阶专业'),
+      hasImage: text.includes('图片'),
+      hasAuto: text.includes('自动'),
+      normalChat: !location.href.includes('temporary'),
+      textTail: text.slice(-1600),
+      buttonsTail: buttons.slice(-40)
+    });
+  })()`);
+}
+
+function ensureImageMode(tab) {
+  let state = getState(tab);
+  let selectedCreateImage = false;
+  if (!(state.hasImage && state.hasAuto)) {
+    clickPlus(tab);
+    delay(0.7);
+    const clicked = clickByJs(tab, "创建图片");
+    if (!clicked.ok) {
+      log("Cannot confirm 创建图片 control; continuing only if Pro advanced state is explicit: " + JSON.stringify(clicked));
+    } else {
+      selectedCreateImage = true;
+    }
+    delay(1.0);
+    state = getState(tab);
+  }
+  if (!state.hasAdvanced) {
+    selectProAdvanced(tab);
+    delay(0.8);
+    state = getState(tab);
+  }
+  const imageModeObserved = (state.hasImage && state.hasAuto)
+    ? "图片 / 自动 / 进阶专业"
+    : (selectedCreateImage ? "创建图片 selected; 图片/自动 pills not visible" : "进阶专业 visible; image mode not separately exposed");
+  state.imageModeObserved = imageModeObserved;
+  if (!(state.hasAdvanced && state.normalChat)) {
+    throw new Error("Preflight failed: " + JSON.stringify(state));
+  }
+  return state;
+}
+
+function selectProAdvanced(tab) {
+  function isConfigDialogOpen() {
+    return pageJson(tab, `(() => JSON.stringify({
+      open: !![...document.querySelectorAll('[role=dialog],div')].find(el => (el.innerText || el.textContent || '').includes('Pro 思考程度'))
+    }))()`).open;
+  }
+
+  if (!isConfigDialogOpen()) {
+    pageJson(tab, `(() => {
+      function fire(el,type){ el.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window})); }
+      const btn = [...document.querySelectorAll('button,[role=button]')]
+        .find(el => {
+          const t = (el.innerText || el.textContent || '').trim();
+          return t === 'Pro' || t === '进阶专业';
+        });
+      if (!btn) return JSON.stringify({ok:false, error:'model/pro pill not found'});
+      btn.scrollIntoView({block:'center'});
+      ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(t => fire(btn,t));
+      return JSON.stringify({ok:true});
+    })()`);
+    delay(0.6);
+    const configured = clickByJs(tab, "配置…");
+    if (!configured.ok) {
+      throw new Error("Cannot open Pro config: " + JSON.stringify(configured));
+    }
+    delay(0.7);
+  }
+
+  const current = pageJson(tab, `(() => JSON.stringify({
+    text: document.body.innerText.slice(-2000),
+    alreadyAdvanced: document.body.innerText.includes('Pro 思考程度\\n进阶') || document.body.innerText.includes('Pro 思考程度 进阶')
+  }))()`);
+  if (!current.alreadyAdvanced) {
+    const opened = pageJson(tab, `(() => {
+      function fire(el,type){ el.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window})); }
+      const btn = [...document.querySelectorAll('button[role=combobox],button')]
+        .find(el => (el.innerText || el.textContent || '').trim() === '标准');
+      if (!btn) return JSON.stringify({ok:false, error:'standard combobox not found'});
+      ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(t => fire(btn,t));
+      return JSON.stringify({ok:true});
+    })()`);
+    if (!opened.ok) {
+      throw new Error("Cannot open Pro effort combobox: " + JSON.stringify(opened));
+    }
+    delay(0.5);
+    const advanced = pageJson(tab, `(() => {
+      function fire(el,type){ el.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window})); }
+      const item = [...document.querySelectorAll('[role=option],div,button')]
+        .find(el => (el.innerText || el.textContent || '').trim() === '进阶');
+      if (!item) return JSON.stringify({ok:false, error:'advanced option not found'});
+      ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(t => fire(item,t));
+      return JSON.stringify({ok:true});
+    })()`);
+    if (!advanced.ok) {
+      throw new Error("Cannot select Pro advanced: " + JSON.stringify(advanced));
+    }
+    delay(0.6);
+  }
+
+  pageJson(tab, `(() => {
+    function fire(el,type){ el.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window})); }
+    const btn = [...document.querySelectorAll('button,[role=button]')]
+      .find(el => (el.getAttribute('aria-label') || '').includes('关闭') || (el.innerText || el.textContent || '').trim() === '关闭');
+    if (btn) {
+      ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(t => fire(btn,t));
+      return JSON.stringify({ok:true, closed:true});
+    }
+    document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', code:'Escape', bubbles:true}));
+    return JSON.stringify({ok:true, closed:false});
+  })()`);
+}
+
+function imageSnapshot(tab) {
+  return pageJson(tab, `(() => {
+    const imgs = [...document.images].map((img, idx) => ({
+      idx,
+      src: img.currentSrc || img.src || '',
+      w: img.naturalWidth || 0,
+      h: img.naturalHeight || 0,
+      rw: Math.round(img.getBoundingClientRect().width),
+      rh: Math.round(img.getBoundingClientRect().height),
+      complete: !!img.complete,
+      top: Math.round(img.getBoundingClientRect().top + window.scrollY),
+      inArticle: !!img.closest('article,[data-message-author-role="assistant"],[data-testid^="conversation-turn"]'),
+      alt: img.alt || ''
+    }));
+    return JSON.stringify({ count: imgs.length, imgs });
+  })()`);
+}
+
+function setPromptAndSend(tab, prompt) {
+  const app = Application.currentApplication();
+  app.includeStandardAdditions = true;
+  app.setTheClipboardTo(prompt);
+  const js = `(() => {
+    function fire(el,type){ el.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window})); }
+    const promptText = ${JSON.stringify(prompt)};
+    const candidates = [
+      ...document.querySelectorAll('#prompt-textarea,[contenteditable=true],textarea[placeholder*="描述"],textarea[aria-label*="ChatGPT"],textarea')
+    ].filter(node => {
+      const r = node.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+    const el = candidates.find(node => node.id === 'prompt-textarea')
+      || candidates.find(node => node.getAttribute('contenteditable') === 'true')
+      || candidates[0];
+    if (!el) return JSON.stringify({ok:false, error:'prompt field not found'});
+    el.scrollIntoView({block:'center'});
+    el.focus();
+    if (el.tagName === 'TEXTAREA') {
+      el.value = '';
+      el.dispatchEvent(new InputEvent('input', {bubbles:true, inputType:'deleteContentBackward'}));
+    } else {
+      document.execCommand('selectAll', false, null);
+      document.execCommand('delete', false, null);
+      el.dispatchEvent(new InputEvent('input', {bubbles:true, inputType:'deleteContentBackward'}));
+    }
+    try {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', promptText);
+      const pasteEvent = new ClipboardEvent('paste', {bubbles:true, cancelable:true, clipboardData:dt});
+      el.dispatchEvent(pasteEvent);
+    } catch (e) {
+      // Fall back to OS paste below.
+    }
+    const fieldText = (el.innerText || el.value || '').slice(0, 200);
+    return JSON.stringify({ok:true, fieldText});
+  })()`;
+  const focused = pageJson(tab, js);
+  if (!focused.ok) {
+    return focused;
+  }
+  if (!focused.fieldText) {
+    const se = Application("System Events");
+    se.keystroke("v", { using: ["command down"] });
+    delay(1.8);
+  } else {
+    delay(0.8);
+  }
+  const sendJs = `(() => {
+    function fire(el,type){ el.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window})); }
+    const candidates = [
+      ...document.querySelectorAll('#prompt-textarea,[contenteditable=true],textarea[placeholder*="描述"],textarea[aria-label*="ChatGPT"],textarea')
+    ].filter(node => {
+      const r = node.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+    const el = candidates.find(node => node.id === 'prompt-textarea')
+      || candidates.find(node => node.getAttribute('contenteditable') === 'true')
+      || candidates[0];
+    const fieldText = el ? (el.innerText || el.value || '').slice(0, 200) : '';
+    const findSend = () => document.querySelector('button[data-testid="send-button"], button[data-testid="composer-submit-button"], #composer-submit-button')
+      || [...document.querySelectorAll('button')].find(b => {
+        const a = b.getAttribute('aria-label') || '';
+        const t = (b.innerText || '').trim();
+        return !b.disabled && (a.includes('发送') || a.includes('提交') || t === '发送');
+      });
+    let btn = findSend();
+    if (!btn) {
+      return JSON.stringify({
+        ok:false,
+        error:'send button not found after prompt insertion',
+        fieldText,
+        buttons:[...document.querySelectorAll('button')].map((b,i)=>({
+          i,
+          id:b.id,
+          testid:b.getAttribute('data-testid'),
+          aria:b.getAttribute('aria-label'),
+          text:(b.innerText||'').trim(),
+          disabled:!!b.disabled
+        })).slice(-50)
+      });
+    }
+    btn.scrollIntoView({block:'center'});
+    ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(t => fire(btn,t));
+    return JSON.stringify({
+      ok:true,
+      fieldText,
+      send:{id:btn.id, testid:btn.getAttribute('data-testid'), aria:btn.getAttribute('aria-label'), text:(btn.innerText||'').trim()}
+    });
+  })()`;
+  return pageJson(tab, sendJs);
+}
+
+function findNewCandidate(tab, knownSrcs) {
+  const js = `(() => {
+    const known = new Set(${JSON.stringify(knownSrcs)});
+    const candidates = [...document.images].map((img, idx) => ({
+      idx,
+      src: img.currentSrc || img.src || '',
+      w: img.naturalWidth || 0,
+      h: img.naturalHeight || 0,
+      rw: Math.round(img.getBoundingClientRect().width),
+      rh: Math.round(img.getBoundingClientRect().height),
+      complete: !!img.complete,
+      top: Math.round(img.getBoundingClientRect().top + window.scrollY),
+      inArticle: !!img.closest('article,[data-message-author-role="assistant"],[data-testid^="conversation-turn"]'),
+      alt: img.alt || ''
+    })).filter(x =>
+      ((x.w >= 512 && x.h >= 512) || (x.rw >= 420 && x.rh >= 230)) &&
+      x.src &&
+      !known.has(x.src) &&
+      x.inArticle
+    ).sort((a,b) => (a.top - b.top) || (a.idx - b.idx));
+    const text = document.body.innerText || '';
+    return JSON.stringify({
+      count:candidates.length,
+      latest:candidates.length ? candidates[candidates.length - 1] : null,
+      generating: /生成|创建|正在|working|loading|stop/i.test(text.slice(-2000)),
+      textTail: text.slice(-1200)
+    });
+  })()`;
+  return pageJson(tab, js);
+}
+
+function fetchImageDataUrl(tab, src) {
+  const key = "__codex_fetch_image_" + Math.random().toString(36).slice(2);
+  pageJson(tab, `(() => {
+    const key = ${JSON.stringify(key)};
+    window[key] = {status:'pending'};
+    fetch(${JSON.stringify(src)}, {credentials:'include'})
+      .then(r => {
+        if (!r.ok) throw new Error('fetch failed ' + r.status);
+        return r.blob();
+      })
+      .then(blob => {
+        const reader = new FileReader();
+        reader.onload = () => { window[key] = {status:'done', data:String(reader.result), type:blob.type, size:blob.size}; };
+        reader.onerror = () => { window[key] = {status:'error', error:String(reader.error)}; };
+        reader.readAsDataURL(blob);
+      })
+      .catch(err => { window[key] = {status:'error', error:String(err && err.message || err)}; });
+    return JSON.stringify({ok:true, key});
+  })()`);
+  const started = Date.now();
+  while ((Date.now() - started) < 60 * 1000) {
+    delay(0.5);
+    const state = pageJson(tab, `(() => JSON.stringify(window[${JSON.stringify(key)}] || {status:'missing'}))()`);
+    if (state.status === "done") {
+      return state;
+    }
+    if (state.status === "error") {
+      throw new Error("fetchImageDataUrl failed: " + JSON.stringify(state));
+    }
+  }
+  throw new Error("Timed out fetching generated image data URL");
+}
+
+function saveCandidate(tab, knownSrcs, outPath) {
+  const js = `(() => {
+    const known = new Set(${JSON.stringify(knownSrcs)});
+    const pairs = [...document.images].map((img, idx) => ({img, idx})).filter(({img}) =>
+      (((img.naturalWidth || 0) >= 512 && (img.naturalHeight || 0) >= 512) ||
+        (img.getBoundingClientRect().width >= 420 && img.getBoundingClientRect().height >= 230)) &&
+      (img.currentSrc || img.src || '') &&
+      !known.has(img.currentSrc || img.src || '') &&
+      !!img.closest('article,[data-message-author-role="assistant"],[data-testid^="conversation-turn"]')
+    ).sort((a,b) => {
+      const at = a.img.getBoundingClientRect().top + window.scrollY;
+      const bt = b.img.getBoundingClientRect().top + window.scrollY;
+      return (at - bt) || (a.idx - b.idx);
+    });
+    if (!pairs.length) return JSON.stringify({ok:false, error:'no new candidate'});
+    const img = pairs[pairs.length - 1].img;
+    const src = img.currentSrc || img.src || '';
+    const rect = img.getBoundingClientRect();
+    if (!img.naturalWidth || !img.naturalHeight) {
+      return JSON.stringify({
+        ok:true,
+        needsFetch:true,
+        info:{
+          src,
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          renderedWidth: Math.round(rect.width),
+          renderedHeight: Math.round(rect.height),
+          alt: img.alt || '',
+          url: location.href,
+          title: document.title
+        }
+      });
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    const data = canvas.toDataURL('image/png');
+    return JSON.stringify({
+      ok:true,
+      data,
+      info:{
+        src: img.currentSrc || img.src || '',
+        width: img.naturalWidth,
+        height: img.naturalHeight,
+        alt: img.alt || '',
+        url: location.href,
+        title: document.title
+      }
+    });
+  })()`;
+  const result = pageJson(tab, js);
+  if (!result.ok) {
+    throw new Error("saveCandidate failed: " + JSON.stringify(result));
+  }
+  if (result.needsFetch) {
+    const fetched = fetchImageDataUrl(tab, result.info.src);
+    writeBase64Png(outPath, fetched.data);
+    result.info.fetchedType = fetched.type || "";
+    result.info.fetchedSize = fetched.size || 0;
+  } else {
+    writeBase64Png(outPath, result.data);
+    delete result.data;
+  }
+  return result.info;
+}
+
+function generateOne(tab, figId, ordinal, total) {
+  const promptPath = PROMPT_DIR + "/" + figId + ".txt";
+  const outPath = IMAGE_DIR + "/" + figId + ".png";
+  const metaPath = IMAGE_DIR + "/" + figId + ".json";
+  const prompt = readText(promptPath);
+  log(`Figure ${ordinal}/${total}: ${figId} preflight`);
+  const preflight = ensureImageMode(tab);
+  const before = imageSnapshot(tab);
+  const knownSrcs = before.imgs.map(x => x.src).filter(Boolean);
+  log(`Figure ${ordinal}/${total}: ${figId} submit prompt, known images=${knownSrcs.length}`);
+  const sent = setPromptAndSend(tab, prompt);
+  if (!sent.ok) {
+    throw new Error("Prompt send failed for " + figId + ": " + JSON.stringify(sent));
+  }
+
+  const started = Date.now();
+  let lastCount = -1;
+  let latest = null;
+  while ((Date.now() - started) < 30 * 60 * 1000) {
+    delay(12);
+    const candidate = findNewCandidate(tab, knownSrcs);
+    if (candidate.count !== lastCount) {
+      lastCount = candidate.count;
+      log(`Figure ${ordinal}/${total}: ${figId} candidate count=${candidate.count}`);
+    }
+    if (candidate.latest && ((candidate.latest.w >= 900 && candidate.latest.h >= 600) || (candidate.latest.rw >= 420 && candidate.latest.rh >= 230))) {
+      latest = candidate.latest;
+      break;
+    }
+  }
+  if (!latest) {
+    throw new Error("Timed out waiting for generated image for " + figId);
+  }
+  delay(2);
+  const info = saveCandidate(tab, knownSrcs, outPath);
+  const hash = sha256(outPath);
+  const meta = {
+    figure_id: figId,
+    prompt_path: promptPath,
+    output_path: outPath,
+    meta_path: metaPath,
+    generated_at: nowIso(),
+    generation_method: "ChatGPT web image workflow",
+    preflight: {
+      model_switcher_seen: "Pro",
+      strength_seen: "进阶专业",
+      composer_seen: preflight.imageModeObserved,
+      normal_chat: preflight.normalChat,
+      url_before_submit: preflight.url,
+    },
+    sent,
+    image: {
+      width: info.width,
+      height: info.height,
+      sha256: hash,
+      src: info.src,
+      conversation_url: info.url,
+    },
+  };
+  writeText(metaPath, JSON.stringify(meta, null, 2) + "\n");
+  appendJsonl(meta);
+  log(`Figure ${ordinal}/${total}: ${figId} saved ${info.width}x${info.height} ${hash.slice(0, 16)}`);
+  return meta;
+}
+
+function main() {
+  ensureDir(IMAGE_DIR);
+  ensureDir(PROMPT_DIR);
+  const target = findChatGptTab();
+  log(`Using Chrome window ${target.wi}, tab ${target.ti}: ${target.url}`);
+  const metas = [];
+  let list = REQUESTED_LIST === "all"
+    ? listPromptIds()
+    : String(REQUESTED_LIST).split(",").map(s => s.trim()).filter(Boolean);
+  if (!list.length) {
+    throw new Error("No prompt ids found. Put <id>.txt files under " + PROMPT_DIR + " or pass id1,id2.");
+  }
+  for (let i = 0; i < list.length; i++) {
+    const figId = list[i];
+    metas.push(generateOne(target.tab, figId, i + 1, list.length));
+    delay(3);
+  }
+  writeText(RUN + "/chatgpt_web_generation_summary.json", JSON.stringify(metas, null, 2) + "\n");
+  log("Completed " + metas.length + " figures");
+}
+
+main();
